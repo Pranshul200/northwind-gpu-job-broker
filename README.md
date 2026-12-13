@@ -1,75 +1,105 @@
 # Northwind Shared GPU Job Broker
 
-Python 3.10+ implementation of the fictional shared GPU broker described in `Take_Home_Exercise.docx`.
+A Python 3.10+ prototype of a shared GPU job broker. It exposes a FastAPI service for submitting and scheduling simulated GPU jobs, records jobs and simulated node costs in SQLite, and provides local text retrieval over the included failure logs.
 
-## Run
+This project does not provision real GPUs or use external datasets or models. All sample inputs are included in this repository.
+
+## Requirements
+
+- Python 3.10 or newer
+- `pip`
+
+## Install and run
+
+Run these commands from the project directory:
 
 ```bash
-python3 -m pip install -e '.[test]'
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e '.[test]'
 uvicorn job_broker:app --reload
 ```
 
-The HTTP service and SQLite database (`job_broker.db`) persist jobs, nodes, and node cost history. SQLite WAL is enabled.
+The API listens at `http://127.0.0.1:8000`. Interactive API documentation is available at:
+
+- `http://127.0.0.1:8000/docs`
+- `http://127.0.0.1:8000/redoc`
+
+The application stores its SQLite database in `job_broker.db` beside the source files. Jobs and simulated time persist across server restarts. The database is created automatically; it is initially empty unless you seed it or submit jobs.
+
+## Load optional demo jobs
+
+To populate the application database with jobs from the included trace, run this once from the project directory, after installing dependencies and before starting the API:
+
+```bash
+python seed_demo.py
+```
+
+The command reads `01a_trace.csv` and submits its jobs to the same `job_broker.db` used by the API. It maps each trace row to the API's supported submission fields (`team`, `gpus`, `estimated_minutes`, and `priority`). Trace GPU requests of 3 are rounded up to 4; requests above 8 are capped at 8, matching the replay behavior.
+
+Seeding is optional and is not performed automatically at startup. It does not erase existing data. Stable idempotency keys mean running it again reuses the demo jobs instead of adding duplicates. The trace's historical `submitted_at` values are not applied: seeded jobs are submitted at the database's current simulated time. The `actual_minutes` and `outcome` fields are used by replay, not by this seed command; the live API requires clients to complete jobs explicitly.
+
+After seeding and starting the API, you can inspect jobs at `http://127.0.0.1:8000/docs` or use:
+
+```bash
+curl -sS http://127.0.0.1:8000/jobs
+```
+
+If the database already contains jobs, this lists those too. To try the service without demo data, skip the seed command and submit jobs through the API.
 
 ## API
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/jobs` | Submit `{team,gpus,estimated_minutes,priority,client_key?}` |
-| `GET` | `/jobs/{id}` | Get one job |
-| `GET` | `/jobs?state=queued` | List jobs, optionally filtered |
-| `POST` | `/jobs/{id}/cancel` | Cancel queued/running job |
-| `POST` | `/jobs/{id}/complete` | Complete with `{outcome:"succeeded"\| "failed"}` |
-| `GET` | `/nodes` | List nodes and remaining GPUs |
-| `POST` | `/clock/advance?minutes=N` | Advance simulated time and run scheduling/reaping |
-| `GET` | `/cost?start=ISO&end=ISO` | Cost and GPU-hour report |
-| `POST` | `/retrieve?query=...&k=5` | Free-text failure retrieval |
-| `POST` | `/retrieval/retrieve` | Retrieval by `{query,log,k}` |
+| `POST` | `/jobs` | Submit a job with `team`, `gpus`, `estimated_minutes`, and optional `priority` and `client_key` |
+| `GET` | `/jobs` | List jobs; optionally filter with `?state=queued` |
+| `GET` | `/jobs/{id}` | Get one job; returns 404 if the ID does not exist |
+| `POST` | `/jobs/{id}/cancel` | Cancel a queued or running job |
+| `POST` | `/jobs/{id}/complete` | Complete a running job with `{"outcome":"succeeded"}` or `{"outcome":"failed"}` |
+| `GET` | `/nodes` | List simulated nodes and free GPU capacity |
+| `POST` | `/clock/advance?minutes=N` | Advance simulated time and run scheduling and idle-node cleanup |
+| `GET` | `/cost?start=ISO&end=ISO` | Get a simulated cost and GPU-hours report |
+| `POST` | `/retrieve?query=...&k=5` | Search failure logs using query parameters |
+| `POST` | `/retrieval/retrieve?k=5` | Search failure logs with a JSON body containing `query` or `log` |
 
-The HTTP submit response is the job's current state. Repeating the same `client_key` returns the original job.
-
-## Scheduling and cost decisions
-
-- Primary scheduling policy: high, then normal, then low priority; within a priority, oldest submission is first. High priority does not preempt running work.
-- Existing team nodes are checked before launch. Nodes are isolated to one team, so data is never shared between teams. This deliberately favors the security opinion over maximum packing efficiency.
-- Smallest node that fits is launched. Launches can fail in bursts and do not consume queue position; scheduling retries later. A launch becomes ready 4-8 simulated minutes later. Fake launches have a 3% permanent-failure rate.
-- Idle reaper default is 10 minutes and can be changed when constructing `Broker`.
-- Maximum 10 live nodes is enforced.
-- Interruptible nodes are not used in the default policy. This avoids interruption complexity and 5% node loss while retaining regular capacity.
-- Node billing starts at launch and has a 10-minute minimum. Billing is per simulated second, rounded by the implementation to whole seconds.
-- Team cost includes node cost and node GPU-hours attributed to the team. Job GPU-hours are requested GPUs x actual running wall-clock hours. Idle GPU-hours are the difference between team node capacity GPU-hours and requested job GPU-hours.
-
-## Restart and synthetic clock
-
-Jobs, nodes, node launch/termination state, idempotency keys and accounting are in SQLite. Node launch/ready/billing times and the simulated clock are persisted. Restarting resumes the same clock; already alive nodes remain billed.
-
-## Replay
+Example submission:
 
 ```bash
-python3 replay.py
+curl -sS -X POST http://127.0.0.1:8000/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"team":"vision","gpus":1,"estimated_minutes":30,"priority":"normal","client_key":"demo-001"}'
 ```
 
-The replay script:
+Supported GPU requests are 1, 2, 4, or 8. Priorities are `high`, `normal`, or `low`; the default is `normal`. `estimated_minutes` must be positive. Repeating a submission with the same `client_key` returns the original job.
 
-- normalizes trace offsets to UTC;
-- coerces out-of-contract `3` GPUs to `4` and `16` GPUs to `8` (the trace contains 3 and 16);
-- submits rows in UTC order and uses `actual_minutes` as the running lifetime;
-- replays `cancelled` and `failed` outcomes;
-- calculates wait p50/p95 per team and node cost;
-- compares priority/oldest-first scheduling with an arrival-order FIFO alternative.
+## Scheduling and simulation
 
-## Retrieval
+- Jobs are ordered by priority (high, normal, low), then submission time. High-priority jobs do not preempt running jobs.
+- Nodes are isolated to one team. The broker tries existing ready nodes for that team before launching another node.
+- Simulated node capacities are 1, 4, and 8 GPUs. New nodes take 4–8 simulated minutes to become ready; the broker allows at most 10 starting or ready nodes.
+- Capacity failures are simulated as temporary bursts: an initial launch attempt has a 15% failure chance, followed by two failed attempts in that burst. Scheduling retries on subsequent broker ticks.
+- Ready nodes with no running jobs are terminated after 10 idle simulated minutes.
+- The simulated clock advances only when `/clock/advance` is called. Jobs do not complete automatically when their estimate elapses; clients must call `/complete` or `/cancel`.
+- Node costs and GPU-hours are simulated estimates, not cloud-provider billing. The default node rates are defined in `job_broker.py`.
 
-The `/retrieve` implementation is a TF-IDF word 1-2 gram cosine similarity index over all failure logs and resolutions. Results with zero similarity are omitted, so unrelated questions return no false-looking match. No external model or network dependency is used.
+## Replay and retrieval evaluation
 
-Run the labelled evaluation:
+The replay script compares priority scheduling with FIFO using the included job trace. It replays actual durations and outcomes, reports per-team wait percentiles and simulated costs, and evaluates retrieval. Replay uses separate temporary databases under `/tmp`; it does not seed or modify the application's `job_broker.db`.
+
+Run it from the project directory:
 
 ```bash
-python3 - <<'PY'
-from replay import evaluate_retrieval
-print(evaluate_retrieval())
-PY
+python replay.py
 ```
+
+To run only the labelled retrieval evaluation:
+
+```bash
+python -c 'from replay import evaluate_retrieval; print(evaluate_retrieval())'
+```
+
+The retrieval implementation builds a local TF-IDF word unigram/bigram index from the included failure logs. It requires no network access or external model. Results with zero similarity are omitted.
 
 ## Tests
 
@@ -77,15 +107,15 @@ PY
 pytest -q
 ```
 
-## Assumptions/cut scope
+## Included data and implementation
 
-- A 3-GPU request is rounded up to the next supported 4-GPU size; a 16-GPU request is capped at the 8-GPU maximum supported node. These are the only trace values outside the contract.
-- Permanent launch failures are modeled by failed starts and capacity bursts; queueing and retry happen automatically.
-- High priority only changes queue order and never preempts a running job.
-- The three-hour target is interpreted as implementation priority. Interruptible capacity, preemption and continuous provider polling are not implemented.
+- `01a_trace.csv`: sample job submissions, durations, priorities, and outcomes used by seeding and replay.
+- `01b_failure_logs.jsonl`: failure logs and resolutions indexed by retrieval.
+- `01c_retrieval_queries.jsonl`: labelled queries used to evaluate retrieval.
+- `job_broker.py`: broker logic, SQLite persistence, and main API.
+- `retrieval.py`: failure-log indexing and retrieval API.
+- `replay.py`: trace replay and retrieval evaluation.
+- `seed_demo.py`: optional, repeat-safe loader for demo jobs in the application database.
+- `test_job_broker.py`: broker and retrieval tests.
 
-## AI use and timing
-
-- AI tools used: GitHub Copilot / this coding assistant.
-- Used for: DOCX extraction, project scaffolding, implementation review, replay wiring, test/doc generation.
-- Started: 2026-12-13. Finished: same work session. Actual implementation/verification time: approximately 2 hours, including AI use.
+The design follows the exercise in `Take_Home_Exercise.docx`. It is a simulation-focused take-home implementation; interruptible capacity, preemption, continuous provider polling, real GPU provisioning, and production authentication are outside its scope.
